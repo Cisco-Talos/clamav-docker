@@ -84,6 +84,27 @@ def combine(image, clamav, platform, digest):
         })
     if not roots or clamav["documentDescribes"] != ["SPDXRef-ClamAV"]:
         raise ValueError("Missing image or ClamAV root package")
+    # Syft may also catalog the embedded SBOM. Use the original build
+    # inventory for those packages so its dependency edges and metadata
+    # are preserved without duplicating their entries.
+    imported = {
+        item["SPDXID"] for item in image["packages"]
+        if item.get("sourceInfo") == f"acquired package info from SBOM: {INSTALLED_SBOM}"
+    }
+    # This is a package-level inventory. BuildKit's file records can omit the
+    # SHA-1 checksums required for SPDX 2.3 file entries.
+    removed = imported | {
+        item["SPDXID"] for section in ("files", "snippets") for item in image.pop(section, [])
+    }
+    image["packages"] = [item for item in image["packages"] if item["SPDXID"] not in imported]
+    for item in image["packages"]:
+        item["filesAnalyzed"] = False
+        for field in ("hasFiles", "packageVerificationCode", "licenseInfoFromFiles"):
+            item.pop(field, None)
+    image["relationships"] = [
+        edge for edge in image.get("relationships", [])
+        if edge["spdxElementId"] not in removed and edge["relatedSpdxElement"] not in removed
+    ]
     existing_ids = {item["SPDXID"] for item in image["packages"]}
     if set(roots) - existing_ids:
         raise ValueError("Image document describes an unknown package")
