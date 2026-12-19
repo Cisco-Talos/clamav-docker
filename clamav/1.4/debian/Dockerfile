@@ -6,6 +6,8 @@ ARG BASE_IMAGE=debian:12-slim
 
 FROM index.docker.io/library/${BASE_IMAGE} AS builder
 
+ARG CLAMAV_BUILD_SBOM=OFF
+
 WORKDIR /src
 
 COPY . /src/
@@ -50,6 +52,7 @@ RUN apt update && apt install -y \
     mkdir -p "./build" && cd "./build" \
     && \
     cmake .. \
+          -DENABLE_SBOM="$CLAMAV_BUILD_SBOM" \
           -DCARGO_HOME=$CARGO_HOME \
           -DCMAKE_BUILD_TYPE="Release" \
           -DCMAKE_INSTALL_PREFIX="/usr" \
@@ -64,6 +67,7 @@ RUN apt update && apt install -y \
           -DENABLE_STATIC_LIB=OFF \
     && \
     make DESTDIR="/clamav" -j$(($(nproc) - 1)) install \
+    && if [ "$CLAMAV_BUILD_SBOM" = "ON" ]; then test -s /clamav/usr/share/clamav/sbom.spdx.json; fi \
     && \
     rm -r \
        "/clamav/usr/include" \

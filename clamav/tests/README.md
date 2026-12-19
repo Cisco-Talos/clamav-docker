@@ -31,3 +31,17 @@ clamav/tests/registry.sh linux/amd64,linux/arm64,linux/ppc64le \
   staging.example/clamav:1.5.5-unprivileged-debian \
   mirror.example/clamav:1.5.5-unprivileged-debian
 ```
+
+### Release SBOMs
+
+Enable `GENERATE_SBOM` on the staging Jenkins job once the ClamAV revision
+supports `ENABLE_SBOM`. The build agent needs Python 3.9 or newer and ORAS 1.5
+with access to the Docker credential configuration. The job combines the
+BuildKit inventory of each runtime image with the ClamAV build SBOM, attaches
+the resulting SPDX document to the immutable platform digest, and checks that
+the registry exposes the attachment. The Alpine jobs also include the
+source-built libxml2 copied into their images.
+
+The archived `release-sbom` directory contains an SPDX document and a digest
+record for each variant and platform. Use that record to confirm that the
+expected SBOM is discoverable in each staging repository before release.

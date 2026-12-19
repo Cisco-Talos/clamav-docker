@@ -1,5 +1,6 @@
 properties([
     parameters([
+        booleanParam(name: 'GENERATE_SBOM', defaultValue: false, description: 'Attach the combined runtime and ClamAV build SBOM to each image platform.'),
         string(name: 'DOCKER_REGISTRY', defaultValue: "docker.io",                                  description: 'The Docker registry to use'),
         string(name: 'REGISTRY_CREDS',  defaultValue: "dockerhub",                                  description: 'The Jenkins credentials ID for the given registry'),
         string(name: 'WEBEX_SPACE_ID',  defaultValue: "b204c1a0-6862-11e8-9dbc-93ef3cfef186",       description: 'ID of Webex space to push pass/fail notifications'),
@@ -52,6 +53,9 @@ node('docker') {
         """
 
         stage('Build Image') {
+            if (params.GENERATE_SBOM) {
+                sh 'command -v python3 && command -v oras'
+            }
             withVault([vaultSecrets: [[ path: "clamavbuild-kv/${params.REGISTRY_CREDS}", engineVersion: 1, secretValues:
                         [[envVar: 'DOCKER_USER', vaultKey: 'username'],[envVar: 'DOCKER_PASSWD', vaultKey: 'password']]]]]) {
                 // Make sure we have the latest base image.
@@ -82,6 +86,7 @@ node('docker') {
                     docker buildx build --no-cache \
                         --target runtime-unprivileged \
                         --build-arg BASE_IMAGE=${FULL_BASE_IMAGE} \
+                        --build-arg CLAMAV_BUILD_SBOM=${params.GENERATE_SBOM ? "ON" : "OFF"} \
                         --sbom=true --provenance mode=max,builder-id=${BUILD_URL} \
                         --annotation org.opencontainers.image.base.name=${FULL_BASE_IMAGE} \
                         --annotation org.cisco.clamav.image.build-number=${BUILD_NUMBER} \
@@ -94,6 +99,14 @@ node('docker') {
                         --tag ${params.ECR_PUBLIC_REPO}:unstable_base \
                         --rm --push .
                 """
+
+                if (params.GENERATE_SBOM) {
+                    sh """
+                        python3 clamav-docker/clamav/release_sbom.py --source-libxml2 release-sbom/base \
+                            "${params.DOCKER_REGISTRY}/${params.NAMESPACE}/${params.IMAGE_NAME}:unstable_base" \
+                            "${params.ECR_PUBLIC_REPO}:unstable_base"
+                    """
+                }
 
                 // Sleep so that images are pushed and indexed properly
                 sh """
@@ -118,9 +131,20 @@ node('docker') {
                         --build-arg REQUIRE_DATABASE=true \
                         -f Dockerfile.add-db .
                 """
+
+                if (params.GENERATE_SBOM) {
+                    sh """
+                        python3 clamav-docker/clamav/release_sbom.py --source-libxml2 release-sbom/database \
+                            "${params.DOCKER_REGISTRY}/${params.NAMESPACE}/${params.IMAGE_NAME}:unstable" \
+                            "${params.ECR_PUBLIC_REPO}:unstable"
+                    """
+                }
             }
         }
 
+        if (params.GENERATE_SBOM) {
+            archiveArtifacts artifacts: 'release-sbom/**/*.json'
+        }
     } catch(err) {
         // log-out, if required
         sh """

@@ -7,6 +7,8 @@ ARG BASE_IMAGE=alpine:latest
 # hadolint ignore=DL3007  latest is the latest stable for alpine
 FROM index.docker.io/library/${BASE_IMAGE} AS builder
 
+ARG CLAMAV_BUILD_SBOM=OFF
+
 WORKDIR /src
 
 COPY . /src/
@@ -64,6 +66,7 @@ RUN apk update && apk upgrade \
     && \
     mkdir -p "./build" && cd "./build" && \
     cmake .. \
+          -DENABLE_SBOM="$CLAMAV_BUILD_SBOM" \
         -D CMAKE_BUILD_TYPE="Release"                                                       \
         -D CMAKE_INSTALL_PREFIX="/usr"                                                      \
         -D CMAKE_INSTALL_LIBDIR="/usr/lib"                                                  \
@@ -79,6 +82,10 @@ RUN apk update && apk upgrade \
         -D LIBXML2_LIBRARY="/opt/libxml2/lib/libxml2.so"                                   \
     && \
     make DESTDIR="/clamav" -j$(($(nproc) - 1)) install && \
+    if [ "$CLAMAV_BUILD_SBOM" = "ON" ]; then \
+        test -s /clamav/usr/share/clamav/sbom.spdx.json && \
+        printf '%s %s\n' "$LIBXML2_VERSION" "$LIBXML2_SHA256" > /clamav/usr/share/clamav/libxml2-source.txt; \
+    fi && \
     rm -r \
        "/clamav/usr/lib/pkgconfig/" \
     && \
