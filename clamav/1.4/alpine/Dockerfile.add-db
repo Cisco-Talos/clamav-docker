@@ -1,5 +1,13 @@
 ARG BASE_IMAGE
 FROM ${BASE_IMAGE}
 
-RUN freshclam --foreground --stdout || true && \
-    rm -f /var/lib/clamav/freshclam.dat /var/lib/clamav/mirrors.dat || true
+ARG REQUIRE_DATABASE=false
+RUN if [ "${REQUIRE_DATABASE}" = true ]; then \
+        freshclam --foreground --stdout && \
+        (test -s /var/lib/clamav/main.cvd || test -s /var/lib/clamav/main.cld) && \
+        (test -s /var/lib/clamav/daily.cvd || test -s /var/lib/clamav/daily.cld) && \
+        rm -f /var/lib/clamav/freshclam.dat /var/lib/clamav/mirrors.dat; \
+    else \
+        freshclam --foreground --stdout || true; \
+        rm -f /var/lib/clamav/freshclam.dat /var/lib/clamav/mirrors.dat || true; \
+    fi

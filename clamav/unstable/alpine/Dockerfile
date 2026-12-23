@@ -107,7 +107,7 @@ RUN apk update && apk upgrade \
     && \
     ctest -V
 
-FROM index.docker.io/library/${BASE_IMAGE}
+FROM index.docker.io/library/${BASE_IMAGE} AS runtime-common
 
 LABEL maintainer="ClamAV bugs <clamav-bugs@external.cisco.com>"
 
@@ -132,18 +132,28 @@ RUN apk update && apk upgrade \
         pcre2 \
         zlib \
     && \
-    rm -rf /var/cache/apk/* && \
-    addgroup -S "clamav" && \
-    adduser -D -G "clamav" -h "/var/lib/clamav" -s "/bin/false" -u 100 -S "clamav" && \
-    install -d -m 755 -g "clamav" -o "clamav" "/var/log/clamav" && \
-    chown -R clamav:clamav /var/lib/clamav
+    rm -rf /var/cache/apk/*
 
 COPY --from=builder "/clamav" "/"
 COPY --from=builder /opt/libxml2/lib/libxml2.so* /usr/lib/
 COPY "./scripts/clamdcheck.sh" "/usr/local/bin/"
-COPY "./scripts/docker-entrypoint.sh" "/init"
+
+FROM runtime-common AS runtime-unprivileged
+
+RUN addgroup -g 1000 -S clamav && \
+    adduser -D -G clamav -h /var/lib/clamav -s /bin/false -u 1000 -S clamav && \
+    install -d -m 755 -g clamav -o clamav /var/lib/clamav /var/log/clamav && \
+    install -d -m 700 -g clamav -o clamav /run/clamav && \
+    sed -i 's|^LocalSocket .*|LocalSocket /run/clamav/clamd.sock|' /etc/clamav/clamd.conf && \
+    sed -i 's|^NotifyClamd .*|# &|' /etc/clamav/freshclam.conf && \
+    sed -i 's|^ClamdSocket .*|# &|' /etc/clamav/clamav-milter.conf && \
+    if [ -d /etc/clamav/certs ]; then \
+        mkdir -p /usr/local/share/clamav && \
+        cp -a /etc/clamav/certs /usr/local/share/clamav/; \
+    fi
+
 COPY "./scripts/docker-entrypoint-unprivileged.sh" "/init-unprivileged"
 
-HEALTHCHECK --start-period=6m CMD clamdcheck.sh
-
-ENTRYPOINT [ "/init" ]
+USER 1000:1000
+HEALTHCHECK --start-period=6m CMD [ -f /run/clamav/custom-command ] || [ "${CLAMAV_NO_CLAMD:-false}" = true ] || clamdscan --config-file=/run/clamav/clamd.conf --ping=1
+ENTRYPOINT [ "/sbin/tini", "--", "/init-unprivileged" ]

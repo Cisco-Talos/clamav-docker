@@ -1,80 +1,77 @@
 # ClamAV in Docker
 
-> IMPORTANT: This readme is for the Debian-based `clamav-debian` Docker image
-> which is a work-in-progress that may eventually replace the Alpine-based
-> `clamav` Docker image.
->
-> `clamav-debian` images are multi-arch images with supported platforms.**
-
 ClamAV can be run within a Docker container. This provides isolation from other
 processes by running it in a containerized environment. If new or unfamiliar
 with Docker, containers or cgroups see [docker.com](https://www.docker.com).
 
-## The official images on Docker Hub
+## Images and tags
 
-ClamAV Debian-based image tags
-[on Docker Hub](https://hub.docker.com/r/clamav/clamav-debian) follow this
-naming convention:
+[`clamav/clamav`](https://hub.docker.com/r/clamav/clamav/tags) is the
+canonical image repository. The [repository tag table](../README.md)
+lists the maintained and development variants.
 
-  - `clamav/clamav-debian:<version>`: A release preloaded with signature
-    databases.
+Debian images support Linux on `amd64`, `arm64` and `ppc64le`. Use
+`clamav/clamav:unstable` for a development image with signatures or
+`clamav/clamav:unstable_base` to download signatures on first startup.
 
-    Using this container will save the ClamAV project some bandwidth.
-    Use this if you will keep the image around so that you don't download the
-    entire database set every time you start a new container. Updating with
-    FreshClam from existing databases set does not use much data.
+The `clamav/clamav-debian` repository is deprecated and its existing
+1.4 and 1.5 tags remain supported. Docker Hub has no automatic redirect
+to the canonical repository. To keep rootful behavior, replace an
+existing `clamav/clamav-debian:1.5` with `clamav/clamav:1.5-debian`.
+Replace `clamav/clamav-debian:1.5_base` with
+`clamav/clamav:1.5_base-debian`. Use the same mapping for other
+maintained feature and patch versions.
 
-  - `clamav/clamav-debian:<version>_base`: A release with no signature
-    databases.
+## Unprivileged images
 
-    Use this container **only** if you mount a volume in your container under
-    `/var/lib/clamav` to persist your signature database databases.
-    This method is the best option because it will reduce data costs for ClamAV
-    and for the Docker registry, but it does require advanced familiarity with
-    Linux and Docker.
+ClamAV 1.4 and 1.5 retain rootful startup on existing tags. The Debian
+preview opts into non-root startup. For ClamAV 1.5, use
+`clamav/clamav:1.5-debian-unprivileged` with preloaded signatures or
+`clamav/clamav:1.5_base-debian-unprivileged` with a database volume.
+The same suffixes apply to ClamAV 1.4 and published patch versions.
+Public ECR uses the same tags.
 
-    > _Caution_: Using this image without mounting an existing database
-    directory will cause FreshClam to download the entire database set each
-    time you start a new container.
+The generic Debian development tags and explicit Alpine development tags
+run as non-root by default. The planned ClamAV 1.6 release will make
+non-root startup the default for normal tags and move the `stable` and
+`latest` aliases with that release.
 
-The `<version>` may be one of three things:
+Both Alpine and Debian unprivileged images use numeric UID:GID
+**`1000:1000`**. This is the user inside the container. Docker Engine rootless
+mode is configured separately. The fixed identity supports least-privilege
+deployments, for example with Kubernetes `runAsNonRoot: true`,
+`allowPrivilegeEscalation: false`, and all capabilities dropped.
 
-1. A **feature version** in the form `X.Y`.
+### Persisting state with a non-root image
 
-   For example: `0.105` points to the latest revision of the latest image for
-   the ClamAV 0.105 feature release.
+Use a new named volume for the signature databases. The container needs
+write access to `/var/lib/clamav`, `/var/log/clamav`, and its private runtime
+directory `/run/clamav` (mode `0700`). Only the database directory typically
+needs to be persisted.
 
-   Docker image tags for feature versions will be updated to the latest
-   revision of the latest patch version image.
+```sh
+docker volume create clamav-db
+docker run --rm --name clamav \
+  --mount source=clamav-db,target=/var/lib/clamav \
+  clamav/clamav:1.5-debian-unprivileged
+```
 
-   > *Tip*: Selecting the ClamAV image tag by feature version is the best
-   > option for stability and security.
+For a database bind mount, create a dedicated directory writable by
+`1000:1000` before starting the container. For an existing root-owned volume,
+stop the old container, back up the data, and migrate ownership once.
+For example, with a Docker-managed database volume named `clamav-db`:
 
-2. A **patch version** in the form `X.Y.Z`.
+```sh
+docker run --rm --user 0:0 --entrypoint chown \
+  --mount source=clamav-db,target=/var/lib/clamav \
+  clamav/clamav:1.5-debian-unprivileged -R 1000:1000 /var/lib/clamav
+```
 
-   For example: `0.105.1` represents the latest revision of the 0.105.1 image.
-
-   Docker image tags for the most recent patch version will be updated to the
-   latest image revision.
-
-   > *Note*: Once a newer patch version exists, the tag for the previous patch
-   > version will no longer be updated for security issues in the base image.
-
-3. A **patch version plus build revision** in the form `X.Y.Z-R`.
-
-   For example `0.105.1-3` represents the third revision of the 0.105.1 image.
-
-   New revisions are created to fix problems with Docker-specific features, and
-   to patch security issues found in the base image.
-
-   Once built, an image tag with a `-R` suffix will never be updated.
-
-   > *Important*: You should never select a tag with a `-R` suffix for use in
-   > production, but it may be useful for historical reference.
-
-You can use the `unstable` version (i.e. `clamav/clamav-debian:unstable` or
-`clamav/clamav-debian:unstable_base`) to try the latest from our development
-branch.
+Use the equivalent host ownership change on a dedicated bind-mount directory.
+The unprivileged entrypoint leaves mount ownership untouched during startup.
+If you mount config files, keep them readable by the container user.
+For volume drivers or shared storage that restrict ownership changes, have the
+storage administrator provision access for UID:GID `1000:1000`.
 
 ## Building the ClamAV image
 
@@ -90,14 +87,18 @@ ClamAV version from
 Then you can build your image. E.g.:
 ```bash
 git clone https://github.com/Cisco-Talos/clamav-docker.git
-git clone --depth 1 https://github.com/Cisco-Talos/clamav.git --branch rel/1.2
+git clone --depth 1 https://github.com/Cisco-Talos/clamav.git --branch rel/1.5
 
-cp -r clamav-docker/clamav/1.2/debian/Dockerfile clamav/.
-cp -r clamav-docker/clamav/1.2/debian/scripts clamav/.
+cp -r clamav-docker/clamav/1.5/debian/Dockerfile clamav/.
+cp -r clamav-docker/clamav/1.5/debian/scripts clamav/.
 cd clamav
 
 docker build --tag "clamav:TICKET-123" .
 ```
+
+For a local 1.4 or 1.5 build, the default final target provides legacy
+rootful startup. Use `docker build --target runtime-unprivileged ...` to
+build the non-root image. The unstable Dockerfile defaults to that target.
 
 ## Running ClamD
 
@@ -109,10 +110,10 @@ or pulled from a Docker registry.
 To pull the ClamAV "unstable" image from Docker Hub, run:
 
 ```bash
-docker pull clamav/clamav-debian:unstable
+docker pull clamav/clamav:unstable
 ```
 
-> _Tip_: Substitute `unstable` with a different version as needed.
+> _Tip_: Use `1.5-debian-unprivileged` to try the maintained-release preview.
 
 To pull _and run_ the official ClamAV images from the Docker Hub registry,
 try the following command:
@@ -123,7 +124,7 @@ docker run \
     --tty \
     --rm \
     --name "clam_container_01" \
-    clamav/clamav-debian:unstable
+    clamav/clamav:unstable
 ```
 
 The above creates an interactive container with the current TTY connected to
@@ -182,7 +183,7 @@ To do so, you have two options:
    docker run -it --rm \
        --name "clam_container_01" \
        --mount source=clam_db,target=/var/lib/clamav \
-       clamav/clamav-debian:unstable_base
+       clamav/clamav:unstable_base
    ```
 
 2. Create a [Bind Mount](https://docs.docker.com/storage/bind-mounts/) that
@@ -202,28 +203,15 @@ To do so, you have two options:
    docker run -it --rm \
        --name "clam_container_01" \
        --mount type=bind,source=/path/to/databases,target=/var/lib/clamav \
-       clamav/clamav-debian:unstable_base
+       clamav/clamav:unstable_base
    ```
 
-   > _Disclaimer_: When using a Bind Mount, the container's entrypoint script
-   will change ownership of this directory to its "clamav" user. This enables
-   FreshClam and ClamD with the required permissions to read and write to the
-   directory, though these changes will also affect those files on the host.
+   > Legacy rootful images change ownership to their internal `clamav` user
+   > during startup, including on a bind mount. For non-root images, follow
+   > the [volume provisioning and migration instructions](#persisting-state-with-a-non-root-image).
 
 If you're thinking about running multiple containers that share a single
 database volume, [here are some notes on how this might work](#multiple-containers-sharing-the-same-mounted-databases).
-
-### Running ClamD using non-root user using --user and --entrypoint
-
-You can run a container using the non-root user "clamav" with the unprivileged entrypoint script. To do this with Docker, you will need to add these two options: `--user "clamav" --entrypoint /init-unprivileged`
-For example:
-```bash
-docker run -it --rm \
-      --user "clamav"
-      --entrypoint /init-unprivileged
-      --name "clam_container_01" \
-    clamav/clamav-debian:unstable_base
-```
 
 ## Running Clam(D)Scan
 
@@ -270,7 +258,7 @@ as:
 ```bash
 docker run -it --rm \
     --mount type=bind,source=/path/to/scan,target=/scandir \
-    clamav/clamav-debian:unstable \
+    clamav/clamav:unstable \
     clamscan /scandir
 ```
 
@@ -282,7 +270,7 @@ up-to-date so that you scan with the latest signatures. E.g.:
 docker run -it --rm \
     --mount type=bind,source=/path/to/scan,target=/scandir \
     --mount type=bind,source=/path/to/databases,target=/var/lib/clamav \
-    clamav/clamav-debian:unstable_base \
+    clamav/clamav:unstable_base \
     clamscan /scandir
 ```
 
@@ -306,15 +294,15 @@ For example:
 ```bash
 docker run -it --rm \
     --mount type=bind,source=/path/to/scan,target=/scandir \
-    --mount type=bind,source=/var/lib/docker/data/clamav/sockets/,target=/run/clamav/
-    clamav/clamav-debian:unstable
+    --mount type=bind,source=/var/lib/docker/data/clamav/sockets/,target=/tmp
+    clamav/clamav:unstable
 ```
 
 ```bash
 docker run -it --rm \
     --mount type=bind,source=/path/to/scan,target=/scandir \
     --mount type=bind,source=/var/lib/docker/data/clamav/sockets/,target=/run/clamav/
-    clamav/clamav-debian:unstable_base \
+    clamav/clamav:unstable_base \
     clamdscan /scandir
 ```
 
@@ -349,37 +337,48 @@ can be added for this purpose. The example uses the entire configuration
 directory, but this can be supplied multiple times if individual files deem to
 be replaced.
 ```bash
-    --mount type=bind,source=/full/path/to/clamav/,target/etc/clamav
+    --mount type=bind,source=/full/path/to/clamav/,target=/etc/clamav
 ```
 
-> _Note_: Even when disabling the `freshclam` daemon, `freshclam` will always
-run at least once during container startup if there is no virus database.
-While not recommended, the virus database location itself `/var/lib/clamav/`
-could be a persistent Docker volume. This however is slightly more advanced
-and out of scope of this document.
+An unprivileged ClamD-only container with a usable database can mount only
+`clamd.conf` under `/etc/clamav`. A FreshClam-only container needs only
+`freshclam.conf`. If a directory mount hides the bundled CVD verification
+certificates, the entrypoint uses a copy from the image. Set
+`CVD_CERTS_DIR` to use a different certificate directory.
+
+In unprivileged images, the milter uses the endpoints set by `ClamdSocket` in
+`clamav-milter.conf`. When that setting is absent, the entrypoint derives an
+endpoint from the runtime ClamD configuration.
+
+When starting ClamD without a usable signature database, the entrypoint
+needs a successful initial download even if the FreshClam daemon is
+disabled. With a usable database, unprivileged images start ClamD during
+an update outage and let FreshClam retry in the background.
 
 ### Automatically apply environment variables to configurations
 
-You can configure both ClamAV and FreshClam dynamically by passing environment variables with specific prefixes when running the container. These variables will be automatically applied to the corresponding configuration files (`/etc/clamav/clamd.conf` for ClamAV and `/etc/clamav/freshclam.conf` for FreshClam).
+Use `CLAMD_CONF_*` and `FRESHCLAM_CONF_*` to set configuration options.
+Rootful images apply the overrides under `/etc/clamav`. Non-root images
+write runtime copies under `/run/clamav`. When both services run together,
+FreshClam uses the runtime ClamD config for reload notifications. In a
+FreshClam-only container, use `NotifyClamd` in `freshclam.conf` or
+`FRESHCLAM_CONF_NotifyClamd` to point to a readable ClamD config that describes
+the scanner's shared socket or reachable TCP endpoint.
+Set `DatabaseDirectory` in both configs when relocating the databases. On
+non-root images, an empty override removes the setting. Set
+`CLAMD_CONF_LocalSocket=` for a TCP-only listener.
 
 #### Usage Example
 
 To update ClamAV and FreshClam configurations using environment variables, run the container with the `-e` flag:
 
 ```bash
-docker run --rm -e CLAMD_CONF_LogTime=no -e CLAMD_CONF_MaxThreads=5 -e FRESHCLAM_CONF_Checks=24 your-clamav-image
+docker run --rm -e CLAMD_CONF_LogTime=no -e CLAMD_CONF_MaxThreads=5 \
+  -e FRESHCLAM_CHECKS=24 clamav/clamav:1.5-debian-unprivileged
 ```
 
-This will result in:
-- `/etc/clamav/clamd.conf`:
-```
-LogTime no
-MaxThreads 5
-```
-- `/etc/clamav/freshclam.conf`:
-```
-Checks 24
-```
+ClamD uses the settings in `/run/clamav/clamd.conf`. FreshClam checks for
+updates 24 times per day.
 
 How It Works
 
@@ -409,6 +408,11 @@ docker exec --interactive --tty "clamav_container_01" /bin/sh
 ```
 
 ### Unix sockets
+
+Non-root images use `/run/clamav/clamd.sock` in the private runtime
+directory. Use TCP or explicitly set `CLAMD_CONF_LocalSocket` to a socket
+file in an appropriately provisioned shared directory. The following
+legacy rootful example uses the default socket under `/tmp`.
 
 The default socket for `clamd` is located inside the container as
 `/tmp/clamd.sock` and can be connected to when exposed via a Docker
@@ -465,15 +469,17 @@ care is to be taken when using TCP communications.
 
 ## Container ClamD health-check
 
-Docker has the ability to run simple `ping` checks on services running inside
-containers. If `clamd` is running inside the container, Docker will on
-occasion send a `ping` to `clamd` on the default port and wait for the pong
-from `clamd`. If `clamd` fails to respond, Docker will treat this as an error.
-The healthcheck results can be viewed with `docker inspect`.
+In unprivileged images, normal service startup checks ClamD at the
+configured socket or TCP endpoint. With `CLAMAV_NO_CLAMD=true`, the
+ClamD probe is skipped. An explicit command such as `sleep 600` leaves
+the container healthy while it runs because the entrypoint skips the
+ClamD probe. A healthy status here means the custom command is running.
+Use `--no-healthcheck` for custom commands on legacy rootful images
+or when using `--entrypoint` to bypass the image entrypoint.
 
-When the container starts up, the health-check also starts up. As loading the
-virus database can take some time, there is a delay configured in the
-`Dockerfile` to try and avoid this race condition.
+The legacy rootful probe sends a ping to ClamD on port 3310. Inspect
+health-check results with `docker inspect`. Both startup modes allow time
+for ClamD to load signatures before failed probes count against health.
 
 ## Performance
 
@@ -537,7 +543,7 @@ You might do something along these lines:
        --name "clam_container_01" \
        --mount source=clam_db,target=/var/lib/clamav \
        --env 'CLAMAV_NO_FRESHCLAMD=true' \
-       clamav/clamav-debian:unstable_base
+       clamav/clamav:unstable_base
    ```
    Wait for the first one to download the databases (if it's a new database
    volume). Then start more:
@@ -546,7 +552,7 @@ You might do something along these lines:
        --name "clam_container_02" \
        --mount source=clam_db,target=/var/lib/clamav \
        --env 'CLAMAV_NO_FRESHCLAMD=true' \
-       clamav/clamav-debian:unstable_base
+       clamav/clamav:unstable_base
    ```
 3. Check for updates, as needed:
    ```bash

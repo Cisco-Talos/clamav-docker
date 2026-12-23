@@ -4,7 +4,8 @@ properties([
         string(name: 'REGISTRY_CREDS',  defaultValue: 'dockerhub',                                  description: 'The Jenkins credentials ID for the given registry'),
         string(name: 'WEBEX_SPACE_ID',  defaultValue: 'b204c1a0-6862-11e8-9dbc-93ef3cfef186',       description: 'ID of Webex space to push pass/fail notifications'),
         string(name: 'NAMESPACE',       defaultValue: 'clamav',                                     description: 'The docker namespace to use'),
-        string(name: 'IMAGE_NAME',      defaultValue: 'clamav-debian',                              description: 'The docker image name to use'),
+        choice(name: 'PUBLISH_DESTINATION', choices: ['staging', 'production'],
+               description: 'Staging publishes to clamav-stage and clamav-stage-debian. Production publishes the official Docker Hub and ECR images.'),
         string(name: 'REPOSITORY',      defaultValue: 'https://github.com/Cisco-Talos/clamav.git',  description: 'The repository from which to build'),
         string(name: 'BRANCH',          defaultValue: 'rel/1.4',                                    description: 'The repository branch for this build'),
         string(name: 'FULL_VERSION',    defaultValue: '1.4.7',                                      description: 'Full version in X.Y.Z format'),
@@ -29,6 +30,11 @@ node('docker-buildx') {
     cleanWs()
 
     def FULL_BASE_IMAGE = "${params.BASE_IMAGE}:${params.BASE_IMAGE_VERSION}-${params.BASE_IMAGE_VARIANT}"
+    def publishProduction = params.PUBLISH_DESTINATION == 'production'
+    def repositoryPrefix = "${params.DOCKER_REGISTRY}/${params.NAMESPACE}"
+    def imageRepository = "${repositoryPrefix}/${publishProduction ? 'clamav' : 'clamav-stage'}"
+    def legacyRepository = "${repositoryPrefix}/${publishProduction ? 'clamav-debian' : 'clamav-stage-debian'}"
+    def ecrRepository = publishProduction ? params.ECR_PUBLIC_REPO : ''
 
     try {
         // Checkout the ClamAV source code
@@ -76,127 +82,38 @@ node('docker-buildx') {
                     docker login --password-stdin --username "${DOCKER_USER}" "${params.DOCKER_REGISTRY}"
                 """
 
-                // ClamAV AWS ECR login
-                withVault([vaultSecrets: [[ path: "clamavbuild-kv/${params.AWS_CREDENTIALS_ID}", engineVersion: 1, secretValues: [
-                    [envVar: 'AWS_ACCESS_KEY_ID', vaultKey: 'aws_access_key_id'],
-                    [envVar: 'AWS_SECRET_ACCESS_KEY', vaultKey: 'aws_secret_access_key']
-                ]]]]) {
+                if (ecrRepository) {
+                    // ClamAV AWS ECR login
+                    withVault([vaultSecrets: [[ path: "clamavbuild-kv/${params.AWS_CREDENTIALS_ID}", engineVersion: 1, secretValues: [
+                        [envVar: 'AWS_ACCESS_KEY_ID', vaultKey: 'aws_access_key_id'],
+                        [envVar: 'AWS_SECRET_ACCESS_KEY', vaultKey: 'aws_secret_access_key']
+                    ]]]]) {
 
-                    sh """
-                    aws ecr-public get-login-password --region us-east-1 | \
-                    docker login --username AWS --password-stdin public.ecr.aws
-                    """
-                }
-                //
-                // Build the following images:
-                //  - X.Y.Z-R,  X.Y.Z-R_base
-                //  - X.Y.Z,    X.Y.Z_base
-                //  - X.Y,      X.Y_base
-                //
-                // And maybe also:
-                //  - latest,   latest_base
-                //  - stable,   stable_base
-                //
-
-                // Build X.Y.Z-R_base image.
-
-                sh """
-                    docker buildx build --no-cache --platform linux/amd64,linux/arm64,linux/ppc64le \
-                        --build-arg BASE_IMAGE=${FULL_BASE_IMAGE} \
-                        --sbom=true --provenance mode=max,builder-id=${BUILD_URL} \
-                        --annotation org.opencontainers.image.base.name=${FULL_BASE_IMAGE} \
-                        --annotation org.cisco.clamav.image.build-number=${BUILD_NUMBER} \
-                        --annotation org.opencontainers.image.url=${params.REPOSITORY} \
-                        --annotation org.opencontainers.image.source=${params.REPOSITORY} \
-                        --annotation org.opencontainers.image.version=${params.FULL_VERSION} \
-                        --annotation org.opencontainers.image.ref.name=${params.BRANCH} \
-                        --annotation org.opencontainers.image.created="\$(date -Iseconds)" \
-                        --tag ${params.DOCKER_REGISTRY}/${params.NAMESPACE}/${params.IMAGE_NAME}:${params.FULL_VERSION}_base \
-                        --tag ${params.DOCKER_REGISTRY}/${params.NAMESPACE}/${params.IMAGE_NAME}:${params.FEATURE_VERSION}_base \
-                        --tag ${params.DOCKER_REGISTRY}/${params.NAMESPACE}/clamav:${params.FULL_VERSION}_base-${params.BASE_IMAGE} \
-                        --tag ${params.DOCKER_REGISTRY}/${params.NAMESPACE}/clamav:${params.FULL_VERSION}_base-${params.BASE_IMAGE}${params.BASE_IMAGE_VERSION}-${params.BASE_IMAGE_VARIANT} \
-                        --tag ${params.DOCKER_REGISTRY}/${params.NAMESPACE}/clamav:${params.FEATURE_VERSION}_base-${params.BASE_IMAGE} \
-                        --tag ${params.DOCKER_REGISTRY}/${params.NAMESPACE}/clamav:${params.FEATURE_VERSION}_base-${params.BASE_IMAGE}${params.BASE_IMAGE_VERSION}-${params.BASE_IMAGE_VARIANT} \
-                        --tag ${params.ECR_PUBLIC_REPO}:${params.FULL_VERSION}_base-${params.BASE_IMAGE} \
-                        --tag ${params.ECR_PUBLIC_REPO}:${params.FULL_VERSION}_base-${params.BASE_IMAGE}${params.BASE_IMAGE_VERSION}-${params.BASE_IMAGE_VARIANT} \
-                        --tag ${params.ECR_PUBLIC_REPO}:${params.FEATURE_VERSION}_base-${params.BASE_IMAGE} \
-                        --tag ${params.ECR_PUBLIC_REPO}:${params.FEATURE_VERSION}_base-${params.BASE_IMAGE}${params.BASE_IMAGE_VERSION}-${params.BASE_IMAGE_VARIANT} \
-                        --rm --push .
-
-                """
-
-                if (params.IS_LATEST) {
-                    // Create & Publish 'stable_base' and 'latest_base' tags.
-                    sh """
-                        docker buildx imagetools create ${params.DOCKER_REGISTRY}/${params.NAMESPACE}/${params.IMAGE_NAME}:${params.FULL_VERSION}_base \
-                            --tag ${params.DOCKER_REGISTRY}/${params.NAMESPACE}/${params.IMAGE_NAME}:stable_base \
-                            --tag ${params.DOCKER_REGISTRY}/${params.NAMESPACE}/${params.IMAGE_NAME}:latest_base \
-                            --tag ${params.DOCKER_REGISTRY}/${params.NAMESPACE}/clamav:stable_base-${params.BASE_IMAGE} \
-                            --tag ${params.DOCKER_REGISTRY}/${params.NAMESPACE}/clamav:stable_base-${params.BASE_IMAGE}${params.BASE_IMAGE_VERSION}-${params.BASE_IMAGE_VARIANT} \
-                            --tag ${params.DOCKER_REGISTRY}/${params.NAMESPACE}/clamav:latest_base-${params.BASE_IMAGE} \
-                            --tag ${params.DOCKER_REGISTRY}/${params.NAMESPACE}/clamav:latest_base-${params.BASE_IMAGE}${params.BASE_IMAGE_VERSION}-${params.BASE_IMAGE_VARIANT}
-
-                        docker buildx imagetools create ${params.ECR_PUBLIC_REPO}:${params.FULL_VERSION}_base-${params.BASE_IMAGE} \
-                            --tag ${params.ECR_PUBLIC_REPO}:stable_base-${params.BASE_IMAGE} \
-                            --tag ${params.ECR_PUBLIC_REPO}:stable_base-${params.BASE_IMAGE}${params.BASE_IMAGE_VERSION}-${params.BASE_IMAGE_VARIANT} \
-                            --tag ${params.ECR_PUBLIC_REPO}:latest_base-${params.BASE_IMAGE} \
-                            --tag ${params.ECR_PUBLIC_REPO}:latest_base-${params.BASE_IMAGE}${params.BASE_IMAGE_VERSION}-${params.BASE_IMAGE_VARIANT}
-                    """
+                        sh """
+                        aws ecr-public get-login-password --region us-east-1 | \
+                        docker login --username AWS --password-stdin public.ecr.aws
+                        """
+                    }
                 }
 
-                // Sleep so that images are pushed and indexed properly
-                sh """
-                sleep 20
-                """
-
-                sh """
-                    docker buildx build --no-cache --platform linux/amd64,linux/arm64,linux/ppc64le \
-                        --sbom=true --provenance mode=max,builder-id=${BUILD_URL} \
-                        --annotation org.opencontainers.image.base.name=${FULL_BASE_IMAGE} \
-                        --annotation org.cisco.clamav.image.build-number=${BUILD_NUMBER} \
-                        --annotation org.opencontainers.image.url=${params.REPOSITORY} \
-                        --annotation org.opencontainers.image.source=${params.REPOSITORY} \
-                        --annotation org.opencontainers.image.version=${params.FULL_VERSION} \
-                        --annotation org.opencontainers.image.ref.name=${params.BRANCH} \
-                        --annotation org.opencontainers.image.created="\$(date -Iseconds)" \
-                        --push \
-                        --build-arg BASE_IMAGE=${params.DOCKER_REGISTRY}/${params.NAMESPACE}/${params.IMAGE_NAME}:${params.FULL_VERSION}_base \
-                        --tag ${params.DOCKER_REGISTRY}/${params.NAMESPACE}/${params.IMAGE_NAME}:${params.FULL_VERSION} \
-                        --tag ${params.DOCKER_REGISTRY}/${params.NAMESPACE}/${params.IMAGE_NAME}:${params.FEATURE_VERSION} \
-                        --tag ${params.DOCKER_REGISTRY}/${params.NAMESPACE}/clamav:${params.FULL_VERSION}-${params.BASE_IMAGE} \
-                        --tag ${params.DOCKER_REGISTRY}/${params.NAMESPACE}/clamav:${params.FULL_VERSION}-${params.BASE_IMAGE}${params.BASE_IMAGE_VERSION}-${params.BASE_IMAGE_VARIANT} \
-                        --tag ${params.DOCKER_REGISTRY}/${params.NAMESPACE}/clamav:${params.FEATURE_VERSION}-${params.BASE_IMAGE} \
-                        --tag ${params.DOCKER_REGISTRY}/${params.NAMESPACE}/clamav:${params.FEATURE_VERSION}-${params.BASE_IMAGE}${params.BASE_IMAGE_VERSION}-${params.BASE_IMAGE_VARIANT} \
-                        --tag ${params.ECR_PUBLIC_REPO}:${params.FULL_VERSION}-${params.BASE_IMAGE} \
-                        --tag ${params.ECR_PUBLIC_REPO}:${params.FULL_VERSION}-${params.BASE_IMAGE}${params.BASE_IMAGE_VERSION}-${params.BASE_IMAGE_VARIANT} \
-                        --tag ${params.ECR_PUBLIC_REPO}:${params.FEATURE_VERSION}-${params.BASE_IMAGE} \
-                        --tag ${params.ECR_PUBLIC_REPO}:${params.FEATURE_VERSION}-${params.BASE_IMAGE}${params.BASE_IMAGE_VERSION}-${params.BASE_IMAGE_VARIANT} \
-                        -f Dockerfile.add-db .
-                """
-
-                // Publish X.Y.Z tag (without the _base suffix)
-
-                sh """
-                sleep 60
-                """
-
-                if (params.IS_LATEST) {
-                    // Create & Publish 'stable' and 'latest' tags.
-                    sh """
-                        docker buildx imagetools create ${params.DOCKER_REGISTRY}/${params.NAMESPACE}/${params.IMAGE_NAME}:${params.FULL_VERSION} \
-                            --tag ${params.DOCKER_REGISTRY}/${params.NAMESPACE}/${params.IMAGE_NAME}:stable \
-                            --tag ${params.DOCKER_REGISTRY}/${params.NAMESPACE}/${params.IMAGE_NAME}:latest \
-                            --tag ${params.DOCKER_REGISTRY}/${params.NAMESPACE}/clamav:stable-${params.BASE_IMAGE} \
-                            --tag ${params.DOCKER_REGISTRY}/${params.NAMESPACE}/clamav:stable-${params.BASE_IMAGE}${params.BASE_IMAGE_VERSION}-${params.BASE_IMAGE_VARIANT} \
-                            --tag ${params.DOCKER_REGISTRY}/${params.NAMESPACE}/clamav:latest-${params.BASE_IMAGE} \
-                            --tag ${params.DOCKER_REGISTRY}/${params.NAMESPACE}/clamav:latest-${params.BASE_IMAGE}${params.BASE_IMAGE_VERSION}-${params.BASE_IMAGE_VARIANT}
-
-                        docker buildx imagetools create ${params.ECR_PUBLIC_REPO}:${params.FULL_VERSION}-${params.BASE_IMAGE} \
-                            --tag ${params.ECR_PUBLIC_REPO}:stable-${params.BASE_IMAGE} \
-                            --tag ${params.ECR_PUBLIC_REPO}:stable-${params.BASE_IMAGE}${params.BASE_IMAGE_VERSION}-${params.BASE_IMAGE_VARIANT} \
-                            --tag ${params.ECR_PUBLIC_REPO}:latest-${params.BASE_IMAGE} \
-                            --tag ${params.ECR_PUBLIC_REPO}:latest-${params.BASE_IMAGE}${params.BASE_IMAGE_VERSION}-${params.BASE_IMAGE_VARIANT}
-                    """
+                // Promote release tags only after the candidate images pass validation.
+                withEnv([
+                    "CLAMAV_SOURCE_URL=${params.REPOSITORY}",
+                    "CLAMAV_SOURCE_REF=${params.BRANCH}",
+                    "CLAMAV_DEBIAN_ALIAS=debian${params.BASE_IMAGE_VERSION}-${params.BASE_IMAGE_VARIANT}",
+                    "CLAMAV_VERSION=${params.FULL_VERSION}",
+                    "CLAMAV_FEATURE=${params.FEATURE_VERSION}",
+                    "CLAMAV_BASE_IMAGE=${FULL_BASE_IMAGE}",
+                    "CLAMAV_IMAGE_REPO=${imageRepository}",
+                    "CLAMAV_LEGACY_REPO=${legacyRepository}",
+                    "CLAMAV_ECR_REPO=${ecrRepository}",
+                    "CLAMAV_MOVING_ALIASES=${params.IS_LATEST}"
+                ]) {
+                    sh '''
+                        sh clamav-docker/clamav/publish.sh debian "$CLAMAV_VERSION" "$CLAMAV_FEATURE" \
+                            "$CLAMAV_BASE_IMAGE" "$CLAMAV_IMAGE_REPO" "$CLAMAV_LEGACY_REPO" \
+                            "$CLAMAV_ECR_REPO" "$CLAMAV_MOVING_ALIASES"
+                    '''
                 }
 
                 // log-out (again)
@@ -214,12 +131,12 @@ node('docker-buildx') {
 
         currentBuild.result = "FAILED"
         sparkSend(
-            message: "Docker build of ${params.FULL_VERSION} from ${params.REPOSITORY} branch ${params.BRANCH} for ${params.NAMESPACE}/${params.IMAGE_NAME} [FAILED](${BUILD_URL})",
+            message: "Docker build of ${params.FULL_VERSION} from ${params.REPOSITORY} branch ${params.BRANCH} for ${imageRepository} [FAILED](${BUILD_URL})",
             spaceList: [[spaceName: "ClamAV Jenkins", spaceId: "${params.WEBEX_SPACE_ID}"]], credentialsId: 'clambuilder', messageType: 'markdown')
         throw err
     }
 
     sparkSend(
-        message: "Docker build of ${params.FULL_VERSION} from ${params.REPOSITORY} branch ${params.BRANCH} for ${params.NAMESPACE}/${params.IMAGE_NAME} [PASSED](${BUILD_URL})",
+        message: "Docker build of ${params.FULL_VERSION} from ${params.REPOSITORY} branch ${params.BRANCH} for ${imageRepository} [PASSED](${BUILD_URL})",
         spaceList: [[spaceName: "ClamAV Jenkins", spaceId: "${params.WEBEX_SPACE_ID}"]], credentialsId: 'clambuilder', messageType: 'markdown')
 }

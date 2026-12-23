@@ -4,7 +4,7 @@ properties([
         string(name: 'REGISTRY_CREDS',  defaultValue: "dockerhub",                                  description: 'The Jenkins credentials ID for the given registry'),
         string(name: 'WEBEX_SPACE_ID',  defaultValue: "b204c1a0-6862-11e8-9dbc-93ef3cfef186",       description: 'ID of Webex space to push pass/fail notifications'),
         string(name: 'NAMESPACE',       defaultValue: "clamav",                                     description: 'The docker namespace to use'),
-        string(name: 'IMAGE_NAME',      defaultValue: "clamav",                                     description: 'The docker image name to use'),
+        string(name: 'IMAGE_NAME',      defaultValue: 'clamav',                                     description: 'The Docker image name to use'),
         string(name: 'REPOSITORY',      defaultValue: "https://github.com/Cisco-Talos/clamav.git",  description: 'The repository from which to build'),
         string(name: 'ECR_PUBLIC_REPO', defaultValue: 'public.ecr.aws/cisco/clamav/clamav',      description: 'ClamAV AWS Public ECR repo'),
         string(name: 'AWS_CREDENTIALS_ID', defaultValue: 'pinkhat-clamav-aws-creds', description: 'Vault path for AWS creds'),
@@ -77,45 +77,25 @@ node('docker') {
                     """
                 }
 
-                // Build 'unstable' and 'unstable_base' images.
-                sh """
-                    docker buildx build --no-cache \
-                        --build-arg BASE_IMAGE=${FULL_BASE_IMAGE} \
-                        --sbom=true --provenance mode=max,builder-id=${BUILD_URL} \
-                        --annotation org.opencontainers.image.base.name=${FULL_BASE_IMAGE} \
-                        --annotation org.cisco.clamav.image.build-number=${BUILD_NUMBER} \
-                        --annotation org.opencontainers.image.url=${params.REPOSITORY} \
-                        --annotation org.opencontainers.image.source=${params.REPOSITORY} \
-                        --annotation org.opencontainers.image.version=${params.FULL_VERSION} \
-                        --annotation org.opencontainers.image.ref.name=${params.BRANCH} \
-                        --annotation org.opencontainers.image.created="\$(date -Iseconds)" \
-                        --tag ${params.DOCKER_REGISTRY}/${params.NAMESPACE}/${params.IMAGE_NAME}:unstable_base \
-                        --tag ${params.ECR_PUBLIC_REPO}:unstable_base \
-                        --rm --push .
-                """
-
-                // Sleep so that images are pushed and indexed properly
-                sh """
-                sleep 20
-                """
-
-                // Generate and push an image without the "_base" suffix that contains the databases.
-                sh """
-                    docker buildx build --no-cache \
-                        --sbom=true --provenance mode=max,builder-id=${BUILD_URL} \
-                        --annotation org.opencontainers.image.base.name=${FULL_BASE_IMAGE} \
-                        --annotation org.cisco.clamav.image.build-number=${BUILD_NUMBER} \
-                        --annotation org.opencontainers.image.url=${params.REPOSITORY} \
-                        --annotation org.opencontainers.image.source=${params.REPOSITORY} \
-                        --annotation org.opencontainers.image.version=${params.FULL_VERSION} \
-                        --annotation org.opencontainers.image.ref.name=${params.BRANCH} \
-                        --annotation org.opencontainers.image.created="\$(date -Iseconds)" \
-                        --push \
-                        --build-arg BASE_IMAGE=${params.DOCKER_REGISTRY}/${params.NAMESPACE}/${params.IMAGE_NAME}:unstable_base \
-                        --tag ${params.DOCKER_REGISTRY}/${params.NAMESPACE}/${params.IMAGE_NAME}:unstable \
-                        --tag ${params.ECR_PUBLIC_REPO}:unstable \
-                        -f Dockerfile.add-db .
-                """
+                // Promote release tags only after the candidate images pass validation.
+                withEnv([
+                    "CLAMAV_SOURCE_URL=${params.REPOSITORY}",
+                    "CLAMAV_SOURCE_REF=main",
+                    "CLAMAV_DEBIAN_ALIAS=",
+                    "CLAMAV_VERSION=unstable",
+                    "CLAMAV_FEATURE=unstable",
+                    "CLAMAV_BASE_IMAGE=${FULL_BASE_IMAGE}",
+                    "CLAMAV_IMAGE_REPO=${params.DOCKER_REGISTRY}/${params.NAMESPACE}/${params.IMAGE_NAME}",
+                    "CLAMAV_LEGACY_REPO=",
+                    "CLAMAV_ECR_REPO=${params.ECR_PUBLIC_REPO}",
+                    "CLAMAV_MOVING_ALIASES=false"
+                ]) {
+                    sh '''
+                        sh clamav-docker/clamav/publish.sh alpine "$CLAMAV_VERSION" "$CLAMAV_FEATURE" \
+                            "$CLAMAV_BASE_IMAGE" "$CLAMAV_IMAGE_REPO" "$CLAMAV_LEGACY_REPO" \
+                            "$CLAMAV_ECR_REPO" "$CLAMAV_MOVING_ALIASES"
+                    '''
+                }
             }
         }
 
@@ -127,12 +107,12 @@ node('docker') {
 
         currentBuild.result = "FAILED"
         sparkSend(
-            message: "Docker build from ${params.REPOSITORY} branch main for ${params.NAMESPACE}/${params.IMAGE_NAME} [FAILED](${BUILD_URL})",
+            message: "Docker build from ${params.REPOSITORY} branch main for ${params.NAMESPACE}/clamav [FAILED](${BUILD_URL})",
             spaceList: [[spaceName: "ClamAV Jenkins", spaceId: "${params.WEBEX_SPACE_ID}"]], credentialsId: 'clambuilder', messageType: 'markdown')
         throw err
     }
 
     sparkSend(
-        message: "Docker build from ${params.REPOSITORY} branch main for ${params.NAMESPACE}/${params.IMAGE_NAME} [PASSED](${BUILD_URL})",
+        message: "Docker build from ${params.REPOSITORY} branch main for ${params.NAMESPACE}/clamav [PASSED](${BUILD_URL})",
         spaceList: [[spaceName: "ClamAV Jenkins", spaceId: "${params.WEBEX_SPACE_ID}"]], credentialsId: 'clambuilder', messageType: 'markdown')
 }

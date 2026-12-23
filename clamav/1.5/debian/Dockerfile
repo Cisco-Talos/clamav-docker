@@ -95,7 +95,7 @@ RUN apt update && apt install -y \
     PYTEST_ADDOPTS="-k 'not quarantine_directory_replacement'" \
         ctest -V --timeout 3000
 
-FROM index.docker.io/library/${BASE_IMAGE}
+FROM index.docker.io/library/${BASE_IMAGE} AS runtime-common
 
 LABEL maintainer="ClamAV bugs <clamav-bugs@external.cisco.com>"
 
@@ -119,18 +119,42 @@ RUN apt-get update && apt-get install -y \
         netcat-openbsd \
     && \
     apt-get clean && rm -rf /var/lib/apt/lists/* && \
-    rm -rf /var/cache/apt/archives && \
-    groupadd -g 1000 "clamav" && \
+    rm -rf /var/cache/apt/archives
+
+COPY --from=builder "/clamav" "/"
+COPY "./scripts/clamdcheck.sh" "/usr/local/bin/"
+
+FROM runtime-common AS runtime-unprivileged
+
+RUN apt-get update && apt-get install -y --no-install-recommends tini && \
+    apt-get clean && rm -rf /var/lib/apt/lists/* && \
+    groupadd -g 1000 clamav && \
+    useradd -M -g clamav -s /bin/false --home-dir /var/lib/clamav -u 1000 -c "Clam Antivirus" clamav && \
+    install -d -m 755 -g clamav -o clamav /var/lib/clamav /var/log/clamav && \
+    install -d -m 700 -g clamav -o clamav /run/clamav && \
+    sed -i 's|^LocalSocket .*|LocalSocket /run/clamav/clamd.sock|' /etc/clamav/clamd.conf && \
+    sed -i 's|^NotifyClamd .*|# &|' /etc/clamav/freshclam.conf && \
+    sed -i 's|^ClamdSocket .*|# &|' /etc/clamav/clamav-milter.conf && \
+    if [ -d /etc/clamav/certs ]; then \
+        mkdir -p /usr/local/share/clamav && \
+        cp -a /etc/clamav/certs /usr/local/share/clamav/; \
+    fi
+
+COPY "./scripts/docker-entrypoint-unprivileged.sh" "/init-unprivileged"
+
+USER 1000:1000
+HEALTHCHECK --start-period=6m CMD [ -f /run/clamav/custom-command ] || [ "${CLAMAV_NO_CLAMD:-false}" = true ] || clamdscan --config-file=/run/clamav/clamd.conf --ping=1
+ENTRYPOINT [ "/usr/bin/tini", "--", "/init-unprivileged" ]
+
+FROM runtime-common AS runtime-rootful
+
+RUN groupadd -g 1000 "clamav" && \
     useradd -m -g clamav -s /bin/false --home-dir /var/lib/clamav -u 1000 -c "Clam Antivirus" clamav && \
     install -d -m 755 -g "clamav" -o "clamav" "/var/log/clamav" && \
     chown -R clamav:clamav /var/lib/clamav
 
-COPY --from=builder "/clamav" "/"
-
-COPY "./scripts/clamdcheck.sh" "/usr/local/bin/"
 COPY "./scripts/docker-entrypoint.sh" "/init"
-COPY "./scripts/docker-entrypoint-unprivileged.sh" "/init-unprivileged"
+COPY "./scripts/docker-entrypoint-legacy-unprivileged.sh" "/init-unprivileged"
 
 HEALTHCHECK --start-period=6m CMD clamdcheck.sh
-
 ENTRYPOINT [ "/init" ]
